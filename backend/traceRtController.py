@@ -1,58 +1,43 @@
-import socket
 import os
-import time
 from resolveTarget import resolve_target
-from probeSender import build_echo_request
+from probeSender import create_probe_socket, send_probe
 from handleRes import handle_res
-from parseRes import CODE_TIMEOUT,interpret
+from resultManager import ResultManager
+from parseRes import TARGET_REACHED, DESTINATION_UNREACHABLE
 
 
 
-def trace_route(target: str, max_hops: int = 30, timeout: float = 1.0) -> dict:
+def trace_route(target: str, max_hops: int = 30, timeout: float = 1.0,
+                probes_per_hop: int = 3) -> dict:
     """从 ttl=1 开始逐跳探测，直到目标回应或到达 max_hops。"""
     target_ip = resolve_target(target)
     ident = os.getpid() & 0xFFFF   # 用进程号当 ICMP id，方便认领自己的响应
-    hops = []
-    is_find = False
+    manager = ResultManager()
+    is_finished = False
+    reached = False
+    seq = 0
 
     for ttl in range(1, max_hops + 1):
         # 按 THINK.md 的设计：每个 TTL 新建一个探测套接字
-        sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
-        sock.setsockopt(socket.IPPROTO_IP, socket.IP_TTL, ttl)
-        packet = build_echo_request(ident, ttl)
+        sock = create_probe_socket(ttl)
+        for _ in range(probes_per_hop):
+            seq += 1
+            sent_at = send_probe(sock, target_ip, ident, seq)
+            result = handle_res(sock, ident, seq, sent_at, timeout)
+            manager.add_probe(ttl, result)
 
-        start = time.time()
-        sock.sendto(packet, (target_ip, 0))
-        res = handle_res(sock, ident, start + timeout)
-        rtt = round((time.time() - start) * 1000, 2)
+            if result["status"] == TARGET_REACHED:    # 目标显式回应，结束
+                reached = True
+                is_finished = True
+                break
+            if result["status"] == DESTINATION_UNREACHABLE:    # 不可达，再往后探测也没意义
+                is_finished = True
+                break
         sock.close()
-
-        if res is None:
-            hops.append({
-                "ttl": ttl, "ip": None, "rtt_ms": None,
-                "code": CODE_TIMEOUT, "message": "超时",
-            })
-            continue
-
-        parsed, ip = res
-        code, message = interpret(parsed["type"])
-        hops.append({
-            "ttl": ttl, "ip": ip, "rtt_ms": rtt,
-            "code": code, "message": message,
-        })
-
-        if parsed["type"] == 0:    # 目标显式回应，结束
-            is_find = True
-            break
-        if parsed["type"] == 3:    # 不可达，再往后探测也没意义
+        if is_finished:
             break
 
-    return {
-        "target": target,
-        "ip": target_ip,
-        "success": is_find,
-        "hops": hops,
-    }
+    return manager.build(target, target_ip, reached)
 
 
 # 方便脱离 FastAPI 单独测试：python icmp_tracer.py www.baidu.com

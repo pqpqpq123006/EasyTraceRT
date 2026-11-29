@@ -26,39 +26,66 @@
 
 后端分为以下六个核心模块：
 
-#### A. 域名解析模块（DNS Resolver）
+#### A. 域名解析模块（resolveTarget.py）
 
-**职责：** 将用户输入的域名或 IP 地址统一转换为目标 IPv4 地址。
+**职责：** 将用户输入的域名或 IP 地址统一转换为目标 IPv4 地址；解析失败时抛出 `socket.gaierror`，由 FastAPI 层转成 400。
 
-输入：IP或域名（DNS解析）
+输入：IP 或域名（IP 直接使用，域名走 DNS）
 
 输出：
+- 保证输入的是正确IP格式、内容（ipadress工具）
 - 目标 IPv4 地址
-- 原始输入地址
 
-#### B. 路由追踪控制模块（Traceroute Controller）
+函数：`resolve_target(target) -> str`
 
-**职责：** 控制整个路由追踪过程，是各个功能模块的调度中心。（主循环）
+#### B. 路由追踪控制模块（traceRtController.py）
+
+**职责：** 只负责编排整个追踪过程：调用 A 解析目标、调用 C 发送探测、调用 D 接收并处理响应、调用 F 保存结果；不构造报文、不直接收发 Socket、不解析 ICMP。
 
 核心参数：
-- `target_ip`：目标 IP。
+- `target`：原始目标（域名或 IP）。
+- `target_ip`：解析后的目标 IP。
 - `max_hops`：最大跳数。
 - `timeout`：单次探测超时时间。
 - `probes_per_hop`：每跳探测次数。
+
+状态变量：
 - `is_finished`：是否结束追踪。
+- `reached`：是否已抵达目标。
+- `seq`：探测序号，从 0 开始，每发一次报文加 1。
 
 流程：
-1. 从 TTL = 1 开始循环。
-2. 将当前 TTL 传递给报文发送模块。
-3. 接收探测结果。
-4. 根据解析结果判断是否继续追踪。
-5. 记录当前跳数的探测结果。
-6. 如果确认抵达目标、收到终止性错误或达到最大跳数，则结束追踪。
-7. 否则 TTL 加 1，开始下一轮探测。
+1. 调用 A 得到 `target_ip`；用 `os.getpid() & 0xFFFF` 作为本次任务的 Identifier。
+2. 从 TTL = 1 开始循环：
+   1. 调用 C 的 `create_probe_socket(ttl)` 创建套接字并设置 TTL。
+   2. 对 `probes_per_hop` 次探测：
+      - `seq += 1`。
+      - 调用 C 的 `send_probe()` 发送报文，得到发送时间。
+      - 调用 D 的 `handle_res()` 得到本次探测结果。
+      - 把结果交给 F 的 `add_probe()` 记录。
+      - 若状态为 `TARGET_REACHED`：`reached = True`、`is_finished = True`，结束本跳。
+      - 若状态为 `DESTINATION_UNREACHABLE`：`is_finished = True`，结束本跳。
+   3. 关闭套接字。
+   4. 若 `is_finished` 为真则结束追踪，否则 TTL 加 1。
+3. 调用 F 的 `build()` 生成最终返回给 FastAPI 的 JSON。
 
-#### C. 探测报文发送模块（Probe Sender）
+终止条件：
+- 状态为 `TARGET_REACHED`。
+- 状态为 `DESTINATION_UNREACHABLE`。
+- TTL 达到 `max_hops`。
 
-**职责：** 创建并发送 ICMP Echo Request 探测报文。
+说明：
+- `TIMEOUT`、`RECEIVE_ERROR` 不终止追踪，继续下一次探测 / 下一跳。
+- 抵达目标的最后一跳可能不足 `probes_per_hop` 次探测。
+
+输出：`{target, ip, success, hops}`，由 F 生成。
+
+#### C. 探测报文发送模块（probeSender.py）
+
+**职责：** 创建 ICMP 原始套接字、设置 TTL、构造并发送 Echo Request。只负责“发”，不接收、不解析、不计算 RTT、不保存结果。
+
+设计该模块前置知识：
+- 知道ICMP的特征字段确定输入参数，然后注入
 
 输入：
 - 目标 IP
@@ -66,14 +93,20 @@
 - ICMP 标识符（Identifier）- 区分不同的探测任务（如一个查baidu，一个查google）
 - 序列号（Sequence Number）- 区分一组任务中的报文（查baidu时Identifier不变，seq递增）
 
+对外函数：
+
+| 函数 | 作用 |
+|---|---|
+| `create_probe_socket(ttl) -> socket` | 创建原始套接字并设置 `IP_TTL` |
+| `send_probe(sock, target_ip, ident, seq) -> float` | 构造 Echo Request、记录发送时间并调用 `sendto()`，返回发送时间 |
+
 处理流程：
 
-1. 创建或获取 ICMP 原始 Socket。
+1. 创建 ICMP 原始 Socket。
 2. 设置当前 IP 数据报的 TTL。
-3. 构造 ICMP Echo Request。
-4. 设置 Identifier 和 Sequence Number。
-5. 记录发送时间。
-6. 通过 `sendto()` 发送报文。
+3. 构造 ICMP Echo Request（type=8、code=0、校验和、Identifier、Sequence Number）。
+4. 记录发送时间。
+5. 通过 `sendto()` 发送报文。
 
 涉及的 Socket API：
 
@@ -84,73 +117,42 @@
 | `sendto()` | 发送 ICMP 报文 |
 
 输出：
-- 发送状态
-- 发送时间
-- 探测报文标识信息
+- 套接字：交给 D 接收响应。
+- 发送时间：交给 D 计算 RTT。
 
-#### D. 响应接收模块（Response Receiver）
+异常：
+- 无管理员权限创建原始套接字 → 抛 `PermissionError`，由 FastAPI 层转 500。
+- `sendto()` 失败 → 抛 `OSError`，向上传递。
 
-**职责：** 接收操作系统交付的 ICMP 响应报文，并处理接收过程中的异常。
+#### D. 响应接收模块（handleRes.py）
+
+**职责：** 用 C 返回的套接字收包，按 Identifier + Sequence Number 匹配本次探测，丢弃无关报文，计算 RTT，把报文交给 E 解析，返回本次探测结果；不决定是否结束追踪（由 B 决定）。
 
 输入：
 - ICMP 接收 Socket
+- 本次探测的 Identifier、Sequence Number
+- 发送时间
 - 超时时间
-- 当前探测报文的标识信息
 
 处理流程：
 
-1. 调用 `recvfrom()` 等待 ICMP 响应。
-2. 接收到报文后，获取原始报文数据和来源 IP。
-3. 根据 Identifier、Sequence Number 等信息匹配当前探测任务。
-4. 记录接收时间。
-5. 计算 RTT。
-6. 将原始报文及相关信息交给响应解析模块。
+1. `deadline = 发送时间 + 超时时间`。
+2. 循环调用 `recvfrom()`，每次用剩余时间设置 `settimeout()`。
+3. 收到报文后调用 E 的 `parse_response()`；解析失败、Type=8、id/seq 不匹配的报文都丢弃，继续等待。
+4. 匹配成功：Echo Reply 比对 `id + seq`；Time Exceeded、Unreachable 比对报文负载中原始请求的 `id + seq`。
+5. 接收时间 − 发送时间 = RTT（毫秒，保留 2 位小数）。
+6. 调用 E 的 `interpret()` 得到业务状态和文案。
+7. 返回本次探测结果。
 
 异常处理：
 
 | 情况 | 处理方式 |
 |---|---|
-| 接收超时 | 返回超时状态 |
-| Socket 权限不足 | 返回权限错误 |
-| Socket 创建失败 | 返回 Socket 初始化错误 |
-| 接收过程发生异常 | 返回接收错误 |
+| 接收超时 | 返回 `TIMEOUT` 结果 |
+| 接收过程发生 `OSError` | 返回 `RECEIVE_ERROR` 结果 |
 | 收到无关报文 | 忽略并继续等待 |
 
-输出：
-- 原始 ICMP 报文
-- 来源 IP
-- RTT
-- 接收状态
-
-#### E. 响应解析模块（ICMP Parser）
-
-**职责：** 解析接收到的 ICMP 报文，根据 Type 和 Code 判断响应含义。
-
-解析内容：
-- IP 首部长度
-- ICMP Type
-- ICMP Code
-- Identifier
-- Sequence Number
-- 响应来源 IP
-
-主要 ICMP 类型：
-
-| Type | Code | 含义 | 处理方式 |
-|---|---|---|---|
-| 0 | 0 | Echo Reply | 确认目标响应，结束追踪 |
-| 3 | 不同值 | Destination Unreachable | 根据 Code 判断不可达原因 |
-| 8 | 0 | Echo Request | 发送请求类型，不作为目标响应 |
-| 11 | 0 / 1 | Time Exceeded | 记录中间路由节点，继续追踪 |
-
-其中：
-
-- Type 11：路由器返回 TTL 超时报文，记录来源 IP。
-- Type 0：结合来源 IP、Identifier 和 Sequence Number，确认是否为目标对当前探测的 Echo Reply。
-- Type 3：需要进一步检查 Code，例如网络不可达、主机不可达、通信被禁止等。
-- Type 8：属于请求报文，不作为接收结果中的成功响应。
-
-输出统一的解析结果：
+输出（每次探测一条）：
 
 ```python
 {
@@ -158,33 +160,77 @@
     "source_ip": "192.168.1.1",
     "icmp_type": 11,
     "icmp_code": 0,
-    "rtt": 12.5
+    "rtt": 12.5,
+    "message": "中转路由响应（TTL 用完）"
 }
 ```
 
-建议定义以下业务状态：
+超时或接收错误时，`source_ip`、`icmp_type`、`icmp_code`、`rtt` 为 `None`，`status` 分别为 `TIMEOUT`、`RECEIVE_ERROR`。
+
+#### E. 响应解析模块（parseRes.py）
+
+**职责：** 只做两件事：把原始字节解析成字段；把 ICMP Type 映射成业务状态。不碰 Socket、不算 RTT、不保存结果、不决定追踪是否结束。
+
+解析内容：
+- IP 首部长度（IHL）
+- ICMP Type、Code
+- Identifier、Sequence Number
+- 差错报文中原始请求的 Identifier、Sequence Number
+
+对外函数：
+
+| 函数 | 作用 |
+|---|---|
+| `parse_response(data) -> dict` | 跳过 IP 头，取出 ICMP 字段（含差错报文内层的 id/seq） |
+| `interpret(icmp_type) -> (status, message)` | Type → 业务状态 + 中文文案 |
+
+主要 ICMP 类型：
+
+| Type | Code | 含义 | 解析结果 |
+|---|---|---|---|
+| 0 | 0 | Echo Reply | `TARGET_REACHED`（目标响应） |
+| 3 | 不同值 | Destination Unreachable | `DESTINATION_UNREACHABLE`（Code 可细分原因，当前统一处理） |
+| 8 | 0 | Echo Request | D 在匹配阶段已丢弃；E 兜底为 `INVALID_RESPONSE` |
+| 11 | 0 / 1 | Time Exceeded | `HOP_REACHED`（中间路由） |
+| 其他 | — | 无法识别 | `INVALID_RESPONSE` |
+
+业务状态（全项目唯一来源，其他模块从这里 import）：
 
 | 状态 | 含义 |
 |---|---|
 | HOP_REACHED | 收到中间路由器响应 |
 | TARGET_REACHED | 确认抵达目标 |
 | DESTINATION_UNREACHABLE | 目标或中间节点报告不可达 |
-| TIMEOUT | 等待超时 |
-| RECEIVE_ERROR | 接收异常 |
+| TIMEOUT | 等待超时（由 D 产生，不是 ICMP 类型） |
+| RECEIVE_ERROR | 接收异常（由 D 产生，不是 ICMP 类型） |
 | INVALID_RESPONSE | 无效或无法识别的响应 |
 
-#### F. 结果管理模块（Result Manager）
+E 只输出字段字典和状态，`source_ip`、`rtt` 由 D 产生并写入探测结果。
 
-**职责：** 统一管理每一跳的探测结果，并向 FastAPI 提供结果数据。
+#### F. 结果管理模块（resultManager.py）
+
+**职责：** 只保存和聚合每跳的探测结果，向 B 提供最终数据。不解析 ICMP、不碰 Socket、不决定追踪是否结束。
+
+对外接口（`ResultManager` 类）：
+
+| 接口 | 作用 |
+|---|---|
+| `manager = ResultManager()` | 创建结果管理器 |
+| `manager.add_probe(ttl, result)` | 记录一次探测结果 |
+| `manager.build(target, target_ip, reached)` | 生成最终返回数据 |
 
 每一跳保存：
 
 - 跳数（TTL）
-- 路由器 IP
-- 每次探测的 RTT
-- 平均 RTT
-- ICMP 响应类型
-- 当前跳数状态
+- 路由器 IP：该跳第一个非空的来源 IP
+- 每次探测的 RTT（超时为 `null`）
+- 平均 RTT：只对非空 RTT 求平均，保留 2 位小数；全部超时为 `null`
+- 跳状态：按优先级取该跳出现过的第一个状态
+- 状态文案：与跳状态对应的中文说明
+
+同一跳多次探测结果不一致时，状态优先级：
+
+`TARGET_REACHED` > `DESTINATION_UNREACHABLE` > `HOP_REACHED` > `RECEIVE_ERROR` > `INVALID_RESPONSE` > `TIMEOUT`
 
 例如：
 
@@ -194,11 +240,23 @@
     "ip": "192.168.1.1",
     "rtts": [12.5, 13.2, 11.8],
     "avg_rtt": 12.5,
-    "status": "HOP_REACHED"
+    "status": "HOP_REACHED",
+    "message": "中转路由响应（TTL 用完）"
 }
 ```
 
-如果某次探测超时，则对应 RTT 记为 null。
+探测次数 = `len(rtts)`；抵达目标的最后一跳可能不足 `probes_per_hop` 次。
+
+顶层返回：
+
+```json
+{
+    "target": "www.baidu.com",
+    "ip": "110.242.68.66",
+    "success": true,
+    "hops": []
+}
+```
 
 ### 2.3 后端整体调用关系
 
@@ -206,22 +264,20 @@
 FastAPI
    │
    ▼
-Traceroute Controller
+B. 路由追踪控制模块
    │
-   ├── DNS Resolver
+   ├── A. 域名解析
    │
-   ├── Probe Sender
-   │       └── 原始 Socket
+   ├── C. 探测报文发送
+   │       └── 原始 Socket（C 创建后交给 D）
    │
-   ├── Response Receiver
-   │       └── 原始 Socket
+   ├── D. 响应接收
+   │       └── E. 响应解析（由 D 调用）
    │
-   ├── ICMP Parser
-   │
-   └── Result Manager
+   └── F. 结果管理
            │
            ▼
-       SSE 实时推送
+       FastAPI 返回 / SSE 实时推送（待实现）
 ```
 
 ## 三、前端设计
@@ -273,6 +329,8 @@ Traceroute Controller
 | `/api/traceroute/start` | POST | 创建路由追踪任务 |
 | `/api/traceroute/stream/{task_id}` | GET | 订阅追踪结果 |
 | `/api/traceroute/stop/{task_id}` | POST | 停止追踪任务 |
+
+当前实现：`main.py` 先提供同步接口 `GET /api/trace?target=...&max_hops=...&timeout=...&probes_per_hop=...`，一次返回完整结果；上表的任务 + SSE 接口属于下一阶段。
 
 ### 4.2 通信流程
 
