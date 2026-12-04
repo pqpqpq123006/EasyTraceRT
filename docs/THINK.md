@@ -17,7 +17,7 @@
 | socket | 原始套接字创建、ICMP 报文收发 |
 | struct | ICMP 二进制报文解析 |
 | asyncio | 异步任务调度 |
-| sse-starlette | 向前端实时推送追踪结果 |
+| StreamingResponse（Starlette 内置） | 以 SSE 格式向前端实时推送 |
 | Pydantic | 请求参数及响应数据校验 |
 
 核心网络通信使用 Python 原生 Socket，不直接调用系统 TraceRT 命令或第三方路由追踪封装。
@@ -28,12 +28,11 @@
 
 #### A. 域名解析模块（resolveTarget.py）
 
-**职责：** 将用户输入的域名或 IP 地址统一转换为目标 IPv4 地址；解析失败时抛出 `socket.gaierror`，由 FastAPI 层转成 400。
+**职责：** 将用户输入的域名或 IP 地址统一转换为目标 IPv4 地址；解析失败时抛出 `socket.gaierror`（同步接口转 400，SSE 任务通过 `error` 事件通知）。
 
-输入：IP 或域名（IP 直接使用，域名走 DNS）
+输入：IP 或域名（先用 `ipaddress.IPv4Address` 检查输入是不是合法 IPv4；不是 IP 再走 DNS）
 
 输出：
-- 保证输入的是正确IP格式、内容（ipadress工具）
 - 目标 IPv4 地址
 
 函数：`resolve_target(target) -> str`
@@ -48,6 +47,8 @@
 - `max_hops`：最大跳数。
 - `timeout`：单次探测超时时间。
 - `probes_per_hop`：每跳探测次数。
+- `on_hop`：可选回调，每跳结束时把该跳结果交给调用方（SSE 推送用）。
+- `stop_event`：可选 `threading.Event`，外部用来停止追踪。
 
 状态变量：
 - `is_finished`：是否结束追踪。
@@ -57,26 +58,32 @@
 流程：
 1. 调用 A 得到 `target_ip`；用 `os.getpid() & 0xFFFF` 作为本次任务的 Identifier。
 2. 从 TTL = 1 开始循环：
-   1. 调用 C 的 `create_probe_socket(ttl)` 创建套接字并设置 TTL。
-   2. 对 `probes_per_hop` 次探测：
+   1. 若 `stop_event` 被设置，结束追踪。
+   2. 调用 C 的 `create_probe_socket(ttl)` 创建套接字并设置 TTL。
+   3. 对 `probes_per_hop` 次探测：
+      - 若 `stop_event` 被设置，结束本跳。
       - `seq += 1`。
       - 调用 C 的 `send_probe()` 发送报文，得到发送时间。
       - 调用 D 的 `handle_res()` 得到本次探测结果。
       - 把结果交给 F 的 `add_probe()` 记录。
       - 若状态为 `TARGET_REACHED`：`reached = True`、`is_finished = True`，结束本跳。
       - 若状态为 `DESTINATION_UNREACHABLE`：`is_finished = True`，结束本跳。
-   3. 关闭套接字。
-   4. 若 `is_finished` 为真则结束追踪，否则 TTL 加 1。
+   4. 若本跳已有探测结果且 `on_hop` 不为空，调用 `on_hop(manager.build_hop(ttl))` 推送本跳结果。
+   5. 关闭套接字。
+   6. 若 `is_finished` 为真则结束追踪，否则 TTL 加 1。
 3. 调用 F 的 `build()` 生成最终返回给 FastAPI 的 JSON。
 
 终止条件：
 - 状态为 `TARGET_REACHED`。
 - 状态为 `DESTINATION_UNREACHABLE`。
 - TTL 达到 `max_hops`。
+- `stop_event` 被设置（前端点了停止）。
 
 说明：
 - `TIMEOUT`、`RECEIVE_ERROR` 不终止追踪，继续下一次探测 / 下一跳。
 - 抵达目标的最后一跳可能不足 `probes_per_hop` 次探测。
+- 停止时已经完成的跳仍会通过 `on_hop` 推送，最终结果只包含已经探测到的部分。
+- 命令行单独测试时不用传 `on_hop` 和 `stop_event`，保持默认 `None`。
 
 输出：`{target, ip, success, hops}`，由 F 生成。
 
@@ -121,7 +128,7 @@
 - 发送时间：交给 D 计算 RTT。
 
 异常：
-- 无管理员权限创建原始套接字 → 抛 `PermissionError`，由 FastAPI 层转 500。
+- 无管理员权限创建原始套接字 → 抛 `PermissionError`（同步接口转 500，SSE 任务通过 `error` 事件通知）。
 - `sendto()` 失败 → 抛 `OSError`，向上传递。
 
 #### D. 响应接收模块（handleRes.py）
@@ -217,7 +224,10 @@ E 只输出字段字典和状态，`source_ip`、`rtt` 由 D 产生并写入探�
 |---|---|
 | `manager = ResultManager()` | 创建结果管理器 |
 | `manager.add_probe(ttl, result)` | 记录一次探测结果 |
+| `manager.build_hop(ttl)` | 把某一跳的多次探测结果聚合成一条（SSE 每跳推送用） |
 | `manager.build(target, target_ip, reached)` | 生成最终返回数据 |
+
+`build()` 内部就是对每一跳调用 `build_hop()`，再拼上 `target`、`ip`、`success`、`hops`。
 
 每一跳保存：
 
@@ -277,8 +287,10 @@ B. 路由追踪控制模块
    └── F. 结果管理
            │
            ▼
-       FastAPI 返回 / SSE 实时推送（待实现）
+       FastAPI 返回 / SSE 实时推送
 ```
+
+任务管理（`task_id`、事件队列、停止信号）放在 `main.py`，不属于 A–F 的 ICMP 核心模块；`main.py` 每收到一跳就通过 SSE 的 `hop` 事件推给前端。
 
 ## 三、前端设计
 
@@ -317,6 +329,7 @@ B. 路由追踪控制模块
 - 正在追踪
 - 追踪完成
 - 追踪失败
+- 已停止（用户点了停止）
 
 ## 四、前后端通信设计
 
@@ -330,17 +343,51 @@ B. 路由追踪控制模块
 | `/api/traceroute/stream/{task_id}` | GET | 订阅追踪结果 |
 | `/api/traceroute/stop/{task_id}` | POST | 停止追踪任务 |
 
-当前实现：`main.py` 先提供同步接口 `GET /api/trace?target=...&max_hops=...&timeout=...&probes_per_hop=...`，一次返回完整结果；上表的任务 + SSE 接口属于下一阶段。
+SSE 用 FastAPI/Starlette 自带的 `StreamingResponse` 实现，不额外依赖 `sse-starlette`。
+
+`POST /api/traceroute/start` 的请求体：
+
+```json
+{
+    "target": "www.cqupt.edu.cn",
+    "max_hops": 30,
+    "timeout": 1.0,
+    "probes_per_hop": 3
+}
+```
+
+返回：
+
+```json
+{"task_id": "0f1e2d..."}
+```
+
+`stream` 每行一个事件（格式为 `data: JSON`）：
+
+```text
+data: {"type": "hop", "hop": {...}}
+
+data: {"type": "done", "result": {...}}
+```
+
+出错时推送：
+
+```text
+data: {"type": "error", "message": "..."}
+```
+
+任务保存在进程内存里，uvicorn 只能开一个 worker；`GET /api/trace` 保留作同步调试接口，一次返回完整结果。
 
 ### 4.2 通信流程
 
 1. React 提交目标地址和追踪参数。
-2. FastAPI 创建追踪任务，返回 Task ID。
-3. React 建立 SSE 连接。
-4. 后端执行路由追踪。
-5. 每完成一跳，将结果推送给 React。
+2. FastAPI 创建追踪任务，返回 `task_id`。
+3. React 用 `EventSource` 连接 `stream/{task_id}`。
+4. 后端在后台线程执行路由追踪。
+5. 每完成一跳，后端推送一条 `hop` 事件。
 6. React 更新路由结果表格。
-7. 追踪完成后，后端推送结束事件。
+7. 追踪完成、出错或被停止时，后端推送 `done` / `error` 事件并关闭连接。
+8. React 需要停止时调用 `stop/{task_id}`，后端在下一次探测前结束任务。
 
 ## 五、测试与验证
 
